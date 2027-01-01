@@ -20,7 +20,7 @@ use niri_ipc::{HSyncPolarity, VSyncPolarity};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
-use smithay::backend::allocator::Fourcc;
+use smithay::backend::allocator::{Fourcc, Format};
 use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{
@@ -70,6 +70,22 @@ use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::renderer::AsGlesRenderer;
 use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
 use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, PanelOrientation};
+
+// Hermes-KMS can scan out NVIDIA block-linear buffers even when its own
+// render node cannot render them. Keep only the validated pair available to
+// the primary NVIDIA renderer; all other display-only devices retain the
+// conservative linear-only default.
+const HERMES_KMS_NVIDIA_MODIFIERS: [u64; 1] = [0x0300000000606010];
+
+fn display_only_render_format_allowed(
+    format: &Format,
+    hermes_kms: bool,
+) -> bool {
+    format.modifier == Modifier::Linear
+        || (hermes_kms
+            && HERMES_KMS_NVIDIA_MODIFIERS
+                .contains(&u64::from(format.modifier)))
+}
 
 // When copying from rendering Nvidia dGPU to target iGPU,
 // it only understands X/Abgr and not X/Argb.
@@ -1442,7 +1458,9 @@ impl Tty {
             .copied()
             .filter(|format| {
                 if device.render_node.is_none() {
-                    return format.modifier == Modifier::Linear;
+                    let hermes_kms = smithay::reexports::drm::Device::get_driver(&device.drm)
+                        .is_ok_and(|driver| driver.name() == "hermes-kms");
+                    return display_only_render_format_allowed(format, hermes_kms);
                 }
 
                 let is_ccs = matches!(
@@ -3638,7 +3656,33 @@ mod tests {
     use niri_config::output::Modeline;
     use niri_ipc::{HSyncPolarity, VSyncPolarity};
 
-    use crate::backend::tty::{calculate_drm_mode_from_modeline, calculate_mode_cvt};
+    use crate::backend::tty::{
+        calculate_drm_mode_from_modeline, calculate_mode_cvt,
+        display_only_render_format_allowed,
+    };
+    use smithay::backend::allocator::{Format, Fourcc};
+    use smithay::reexports::gbm::Modifier;
+
+    #[test]
+    fn display_only_formats_keep_linear_default_and_allow_validated_hermes_pair() {
+        let linear = Format {
+            code: Fourcc::Argb8888,
+            modifier: Modifier::Linear,
+        };
+        let nvidia = Format {
+            code: Fourcc::Abgr8888,
+            modifier: Modifier::Unrecognized(0x0300000000606010),
+        };
+        let other_nvidia = Format {
+            code: Fourcc::Abgr8888,
+            modifier: Modifier::Unrecognized(0x0300000000606014),
+        };
+
+        assert!(display_only_render_format_allowed(&linear, false));
+        assert!(!display_only_render_format_allowed(&nvidia, false));
+        assert!(!display_only_render_format_allowed(&other_nvidia, true));
+        assert!(display_only_render_format_allowed(&nvidia, true));
+    }
 
     #[test]
     fn test_calculate_drmmode_from_modeline() {
