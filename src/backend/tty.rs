@@ -20,7 +20,7 @@ use niri_ipc::{HSyncPolarity, VSyncPolarity};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
-use smithay::backend::allocator::Fourcc;
+use smithay::backend::allocator::{Format, Fourcc};
 use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{
@@ -47,6 +47,7 @@ use smithay::reexports::drm::control::{
     self, connector, crtc, plane, property, AtomicCommitFlags, Device, Mode as DrmMode, ModeFlags,
     ModeTypeFlags, PlaneType, ResourceHandle,
 };
+use smithay::reexports::drm::Device as _;
 use smithay::reexports::gbm::Modifier;
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
@@ -70,6 +71,19 @@ use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::renderer::AsGlesRenderer;
 use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
 use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, PanelOrientation};
+
+// Hermes-KMS can scan out the measured NVIDIA block-linear layout even when
+// its own render node cannot render it. Keep that exact format available to
+// the primary NVIDIA renderer; other display-only devices retain the
+// conservative linear-only default.
+const HERMES_KMS_NVIDIA_MODIFIER: u64 = 0x0300000000606010;
+
+fn display_only_render_format_allowed(format: &Format, hermes_kms: bool) -> bool {
+    format.modifier == Modifier::Linear
+        || (hermes_kms
+            && format.code == Fourcc::Argb8888
+            && u64::from(format.modifier) == HERMES_KMS_NVIDIA_MODIFIER)
+}
 
 // When copying from rendering Nvidia dGPU to target iGPU,
 // it only understands X/Abgr and not X/Argb.
@@ -1437,12 +1451,17 @@ impl Tty {
         // would still be a bad idea to remove this until Smithay has some kind of full-device
         // modesetting test that is able to "downgrade" existing connector modifiers to get enough
         // bandwidth for a newly connected one.
+        let hermes_kms = device.render_node.is_none()
+            && device
+                .drm
+                .get_driver()
+                .is_ok_and(|driver| driver.name() == "hermes-kms");
         let render_formats = render_formats
             .iter()
             .copied()
             .filter(|format| {
                 if device.render_node.is_none() {
-                    return format.modifier == Modifier::Linear;
+                    return display_only_render_format_allowed(format, hermes_kms);
                 }
 
                 let is_ccs = matches!(
@@ -3638,7 +3657,51 @@ mod tests {
     use niri_config::output::Modeline;
     use niri_ipc::{HSyncPolarity, VSyncPolarity};
 
-    use crate::backend::tty::{calculate_drm_mode_from_modeline, calculate_mode_cvt};
+    use crate::backend::tty::{
+        calculate_drm_mode_from_modeline, calculate_mode_cvt, display_only_render_format_allowed,
+    };
+    use smithay::backend::allocator::{Format, Fourcc};
+    use smithay::reexports::gbm::Modifier;
+
+    #[test]
+    fn display_only_formats_keep_linear_default_and_allow_validated_hermes_pair() {
+        let linear = Format {
+            code: Fourcc::Argb8888,
+            modifier: Modifier::Linear,
+        };
+        let validated = Format {
+            code: Fourcc::Argb8888,
+            modifier: Modifier::Unrecognized(0x0300000000606010),
+        };
+        let ten_bit = Format {
+            code: Fourcc::Xbgr2101010,
+            modifier: Modifier::Unrecognized(0x0300000000606010),
+        };
+        let other_modifier = Format {
+            code: Fourcc::Xrgb8888,
+            modifier: Modifier::Unrecognized(0x0300000000606014),
+        };
+
+        assert!(display_only_render_format_allowed(&linear, false));
+        assert!(!display_only_render_format_allowed(&validated, false));
+        assert!(!display_only_render_format_allowed(&other_modifier, true));
+        assert!(!display_only_render_format_allowed(
+            &Format {
+                code: Fourcc::Xrgb8888,
+                ..validated
+            },
+            true
+        ));
+        assert!(!display_only_render_format_allowed(
+            &Format {
+                code: Fourcc::Argb8888,
+                ..other_modifier
+            },
+            true
+        ));
+        assert!(!display_only_render_format_allowed(&ten_bit, true));
+        assert!(display_only_render_format_allowed(&validated, true));
+    }
 
     #[test]
     fn test_calculate_drmmode_from_modeline() {
