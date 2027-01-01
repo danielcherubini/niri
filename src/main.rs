@@ -299,6 +299,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .run(None, &mut state, |state| state.refresh_and_flush_clients())
         .unwrap();
 
+    if let Some(tty) = state.backend.tty_checked() {
+        tty.finish_private_seat(&mut state.niri);
+    }
     Ok(())
 }
 
