@@ -24,6 +24,13 @@ use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_lay
 use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, ZwlrLayerSurfaceV1,
 };
+use smithay::reexports::wayland_protocols_wlr::output_management::v1::client::{
+    zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1,
+    zwlr_output_configuration_v1::ZwlrOutputConfigurationV1,
+    zwlr_output_head_v1::{self, ZwlrOutputHeadV1},
+    zwlr_output_manager_v1::{self, ZwlrOutputManagerV1},
+    zwlr_output_mode_v1::ZwlrOutputModeV1,
+};
 use smithay::reexports::wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 use smithay::reexports::wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 use wayland_backend::client::Backend;
@@ -71,6 +78,10 @@ pub struct State {
     pub viewporter: Option<WpViewporter>,
     pub ksim: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
     pub hotkey_manager: Option<XxHotkeyManagerV1>,
+    pub output_manager: Option<ZwlrOutputManagerV1>,
+    pub output_heads: Vec<ZwlrOutputHeadV1>,
+    pub output_manager_serial: u32,
+    pub output_events: Vec<super::output_management::OutputEvent>,
 
     pub hotkey_events: Vec<HotkeyEvent>,
     pub hotkey_events_looked_at: usize,
@@ -297,6 +308,10 @@ impl Client {
             viewporter: None,
             ksim: None,
             hotkey_manager: None,
+            output_manager: None,
+            output_heads: Vec::new(),
+            output_manager_serial: 0,
+            output_events: Vec::new(),
             hotkey_events: Vec::new(),
             hotkey_events_looked_at: 0,
             windows: Vec::new(),
@@ -722,6 +737,9 @@ impl Dispatch<WlRegistry, ()> for State {
                 } else if interface == ZwlrLayerShellV1::interface().name {
                     let version = min(version, ZwlrLayerShellV1::interface().version);
                     state.layer_shell = Some(registry.bind(name, version, qh, ()));
+                } else if interface == ZwlrOutputManagerV1::interface().name {
+                    let version = min(version, ZwlrOutputManagerV1::interface().version);
+                    state.output_manager = Some(registry.bind(name, version, qh, ()));
                 } else if interface == ZwlrVirtualPointerManagerV1::interface().name {
                     let version = min(version, ZwlrVirtualPointerManagerV1::interface().version);
                     state.virtual_pointer_manager = Some(registry.bind(name, version, qh, ()));
@@ -763,6 +781,82 @@ impl Dispatch<WlRegistry, ()> for State {
         }
     }
 }
+
+impl Dispatch<ZwlrOutputManagerV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwlrOutputManagerV1,
+        event: <ZwlrOutputManagerV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        match event {
+            smithay::reexports::wayland_protocols_wlr::output_management::v1::client::zwlr_output_manager_v1::Event::Head { head } => {
+                state.output_heads.push(head);
+            }
+            smithay::reexports::wayland_protocols_wlr::output_management::v1::client::zwlr_output_manager_v1::Event::Done { serial } => {
+                state.output_manager_serial = serial;
+            }
+            smithay::reexports::wayland_protocols_wlr::output_management::v1::client::zwlr_output_manager_v1::Event::Finished => {}
+            _ => unreachable!(),
+        }
+    }
+
+    wayland_client::event_created_child!(State, ZwlrOutputManagerV1, [
+        zwlr_output_manager_v1::EVT_HEAD_OPCODE => (ZwlrOutputHeadV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrOutputHeadV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwlrOutputHeadV1,
+        _event: <ZwlrOutputHeadV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+
+    wayland_client::event_created_child!(State, ZwlrOutputHeadV1, [
+        zwlr_output_head_v1::EVT_MODE_OPCODE => (ZwlrOutputModeV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrOutputModeV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwlrOutputModeV1,
+        _event: <ZwlrOutputModeV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwlrOutputConfigurationV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwlrOutputConfigurationV1,
+        event: <ZwlrOutputConfigurationV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        use smithay::reexports::wayland_protocols_wlr::output_management::v1::client::zwlr_output_configuration_v1;
+        let event = match event {
+            zwlr_output_configuration_v1::Event::Succeeded => super::output_management::OutputEvent::Succeeded,
+            zwlr_output_configuration_v1::Event::Failed => super::output_management::OutputEvent::Failed,
+            zwlr_output_configuration_v1::Event::Cancelled => super::output_management::OutputEvent::Cancelled,
+            _ => unreachable!(),
+        };
+        state.output_events.push(event);
+    }
+}
+
+wayland_client::delegate_noop!(State: ZwlrOutputConfigurationHeadV1);
 
 impl Dispatch<WlOutput, ()> for State {
     fn event(
